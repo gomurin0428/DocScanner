@@ -399,8 +399,7 @@ struct PageFlattener {
         for index in oldEdges.indices where !fittedSides[index] || rescannedEdges[index].count == 2 {
             let pair = edgeCornerIndices[index]
             guard let retained = edge(fits[index], from: newCorners[pair[0]], to: newCorners[pair[1]],
-                                      measured: oldEdges[index]),
-                  retained.count == oldEdges[index].count else { return recovered }
+                                      measured: oldEdges[index]) else { return recovered }
             updated[index] = retained
         }
         let refined = DocumentBoundary(top: updated[0], right: updated[1], bottom: updated[2], left: updated[3])

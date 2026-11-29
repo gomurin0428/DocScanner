@@ -545,6 +545,58 @@ final class PageFlattenerTests: XCTestCase {
     }
 
     func testFitGuidedRefinementReplacesOutwardFitWithSustainedPaperEdge() throws {
+        let (image, seed) = try outwardFitFixture()
+        let paperLeft = 240.0
+        let local = try flattener.refineBoundary(image, boundary: seed)
+        XCTAssertEqual(local.left.count, 2)
+        XCTAssertTrue([local.top, local.right, local.bottom].allSatisfy { $0.count > 2 })
+        let coarse = try XCTUnwrap(flattener.recoverPhotoBoundary(image, boundary: seed, preservingMeasuredEdges: local))
+        XCTAssertGreaterThan(coarse.left.count, 2)
+        XCTAssertTrue(coarse.left.allSatisfy { $0.x * CGFloat(image.width) < paperLeft - 3 })
+        let refined = try XCTUnwrap(flattener.recoverPhotoBoundary(
+            image, boundary: seed, preservingMeasuredEdges: local, refineFittedSides: true))
+        XCTAssertEqual(refined.left.count, 17)
+        for point in refined.left {
+            XCTAssertEqual(point.x * CGFloat(image.width), paperLeft, accuracy: 1.25)
+        }
+        for (before, after) in [(coarse.top, refined.top), (coarse.right, refined.right),
+                                (coarse.bottom, refined.bottom)] {
+            XCTAssertEqual(Array(before.dropFirst().dropLast()), Array(after.dropFirst().dropLast()))
+        }
+    }
+
+    func testFitGuidedRefinementTrimsAdjacentSampleWithoutDiscardingRescan() throws {
+        let (image, seed) = try outwardFitFixture()
+        let local = try flattener.refineBoundary(image, boundary: seed)
+        let start = try XCTUnwrap(local.top.first)
+        let end = try XCTUnwrap(local.top.last)
+        let x = 236.0 / CGFloat(image.width)
+        let t = (x - start.x) / (end.x - start.x)
+        let nearCorner = CGPoint(x: x, y: start.y + t * (end.y - start.y))
+        let interior = local.top.dropFirst().dropLast().filter { $0.x > 250.0 / CGFloat(image.width) }
+        XCTAssertGreaterThan(interior.count, 1)
+
+        func recover(with interior: [CGPoint], rescan: Bool) throws -> DocumentBoundary {
+            let measured = DocumentBoundary(top: [start, nearCorner] + interior + [end],
+                                            right: local.right, bottom: local.bottom, left: local.left)
+            return try XCTUnwrap(flattener.recoverPhotoBoundary(
+                image, boundary: seed, preservingMeasuredEdges: measured, refineFittedSides: rescan))
+        }
+        let coarse = try recover(with: interior, rescan: false)
+        XCTAssertTrue(coarse.top.dropFirst().dropLast().contains(nearCorner))
+        XCTAssertLessThan(coarse.corners[0].x, nearCorner.x)
+
+        let refined = try recover(with: interior, rescan: true)
+        XCTAssertGreaterThan(refined.corners[0].x, nearCorner.x)
+        XCTAssertEqual(refined.corners[0].x * CGFloat(image.width), 240, accuracy: 1.25)
+        XCTAssertEqual(Array(refined.top.dropFirst().dropLast()), interior)
+
+        let unsupported = try recover(with: [], rescan: false)
+        let unsupportedRescan = try recover(with: [], rescan: true)
+        XCTAssertEqual(unsupportedRescan, unsupported)
+    }
+
+    private func outwardFitFixture() throws -> (CGImage, DocumentBoundary) {
         let size = CGSize(width: 800, height: 900)
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 1
@@ -563,22 +615,7 @@ final class PageFlattenerTests: XCTestCase {
             CGPoint(x: 204.0 / 800, y: 1 - 144.0 / 900), CGPoint(x: 660.0 / 800, y: 1 - 144.0 / 900),
             CGPoint(x: 660.0 / 800, y: 1 - 800.0 / 900), CGPoint(x: 204.0 / 800, y: 1 - 800.0 / 900)
         ])
-        let local = try flattener.refineBoundary(image, boundary: seed)
-        XCTAssertEqual(local.left.count, 2)
-        XCTAssertTrue([local.top, local.right, local.bottom].allSatisfy { $0.count > 2 })
-        let coarse = try XCTUnwrap(flattener.recoverPhotoBoundary(image, boundary: seed, preservingMeasuredEdges: local))
-        XCTAssertGreaterThan(coarse.left.count, 2)
-        XCTAssertTrue(coarse.left.allSatisfy { $0.x * size.width < paperLeft - 3 })
-        let refined = try XCTUnwrap(flattener.recoverPhotoBoundary(
-            image, boundary: seed, preservingMeasuredEdges: local, refineFittedSides: true))
-        XCTAssertEqual(refined.left.count, 17)
-        for point in refined.left {
-            XCTAssertEqual(point.x * size.width, paperLeft, accuracy: 1.25)
-        }
-        for (before, after) in [(coarse.top, refined.top), (coarse.right, refined.right),
-                                (coarse.bottom, refined.bottom)] {
-            XCTAssertEqual(Array(before.dropFirst().dropLast()), Array(after.dropFirst().dropLast()))
-        }
+        return (image, seed)
     }
 
     func testPhotoRecoveryFindsDarkPaperOnLightBackground() throws {
