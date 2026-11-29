@@ -132,10 +132,11 @@ struct DocumentImageProcessor {
             ])?.outputImage else {
                 throw ImageProcessingError.filterFailed("CIMinimumCompositing")
             }
-            ci = try ShadingCorrector.preserveBrightChromaticContrast(
+            let control = try ShadingCorrector.preserveBrightChromaticContrast(
                 colorCombined.cropped(to: extent), source: gray, local: local.cropped(to: extent),
                 chromatic: chromaticRamp
             )
+            ci = try ShadingCorrector.preserveDarkStrokesOnBrightPaper(control, source: ci, radius: radius)
         }
 
         // 出力を入力 extent に合わせてピクセルサイズを保持する

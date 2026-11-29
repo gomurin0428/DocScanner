@@ -47,6 +47,212 @@ enum ShadingCorrector {
     }
     """)
 
+    private static let existingInkLevel: CGFloat = 0.55
+
+    private static let faintStrokeKernel = CIKernel(source: """
+    float lumaAt(sampler image, vec2 point) {
+        return sample(image, samplerTransform(image, point)).r;
+    }
+
+    bool hasShoulders(sampler source, vec2 point, vec2 offset, float center) {
+        float a = lumaAt(source, point + offset) - center;
+        float b = lumaAt(source, point - offset) - center;
+        return min(a, b) >= 0.012 && max(a, b) >= 0.018;
+    }
+
+    bool isStrokeAxis(sampler source, vec2 point, vec2 axis, float center, float probe) {
+        if (!(hasShoulders(source, point, axis, center) || hasShoulders(source, point, probe * axis, center))) {
+            return false;
+        }
+        vec2 tangent = vec2(-axis.y, axis.x);
+        return min(lumaAt(source, point + tangent), lumaAt(source, point - tangent)) <= center + 0.024;
+    }
+
+    bool descendsToInk(sampler source, sampler control, vec2 point,
+                       float center, float reach, float inkLevel) {
+        vec2 h = vec2(1.0, 0.0);
+        vec2 v = vec2(0.0, 1.0);
+        vec2 gradient = vec2(lumaAt(source, point + h) - lumaAt(source, point - h),
+                             lumaAt(source, point + v) - lumaAt(source, point - v));
+        float magnitude = length(gradient);
+        if (magnitude <= 0.014) {
+            return false;
+        }
+        vec2 downhill = -gradient / magnitude;
+        float previous = center;
+        for (int tap = 1; tap <= 9; tap++) {
+            float i = float(tap);
+            float distance = i <= 4.0 ? i : 4.0 + (reach - 4.0) * (i - 4.0) / 5.0;
+            vec2 next = point + distance * downhill;
+            float current = lumaAt(source, next);
+            if (current > min(center, previous) + 0.004) {
+                return false;
+            }
+            if (lumaAt(control, next) <= inkLevel) {
+                return true;
+            }
+            previous = current;
+        }
+        return false;
+    }
+
+    bool hasSharpeningRing(sampler source, sampler control, vec2 point, vec2 inward,
+                           float center, float probe, float reach, float inkLevel) {
+        float crest = center;
+        float offset = 0.0;
+        for (int tap = 1; tap <= 6; tap++) {
+            float distance = float(tap);
+            float luma = lumaAt(source, point + distance * inward);
+            if (luma > crest) {
+                crest = luma;
+                offset = distance;
+            }
+        }
+        if (crest < center + 0.026) {
+            return false;
+        }
+        float paper = max(lumaAt(source, point - (probe + 2.0) * inward),
+                          lumaAt(source, point - (probe + 4.0) * inward));
+        paper = max(paper, lumaAt(source, point - (probe + 6.0) * inward));
+        if (crest < paper + 0.018 || paper < center + 0.012) {
+            return false;
+        }
+        vec2 peak = point + offset * inward;
+        vec2 tangent = 1.25 * vec2(-inward.y, inward.x);
+        bool crestLeft = lumaAt(source, peak + tangent) >= paper + 0.012;
+        bool crestRight = lumaAt(source, peak - tangent) >= paper + 0.012;
+        if (!crestLeft && !crestRight) {
+            return false;
+        }
+        for (int tap = 1; tap <= 12; tap++) {
+            float distance = offset + (reach - offset) * float(tap) / 12.0;
+            vec2 ink = point + distance * inward;
+            if (lumaAt(control, ink) <= inkLevel &&
+                ((crestLeft && lumaAt(control, ink + tangent) <= inkLevel) ||
+                 (crestRight && lumaAt(control, ink - tangent) <= inkLevel))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    kernel vec4 recoverFaintStroke(sampler control, sampler source, sampler candidate, sampler nearbyControl,
+                                  float inkLevel, float probe, float reach) {
+        vec2 point = destCoord();
+        vec4 original = sample(control, samplerTransform(control, point));
+        if (lumaAt(nearbyControl, point) <= inkLevel) {
+            return original;
+        }
+        vec4 evidence = sample(candidate, samplerTransform(candidate, point));
+        if (evidence.a == 0.0 || evidence.r >= original.r) {
+            return original;
+        }
+        float center = lumaAt(source, point);
+        float axialProbe = probe >= 3.5 ? 4.0 : 3.0;
+        float diagonalProbe = 0.70710678 * probe + 0.5 >= 3.0 ? 3.0 : 2.0;
+        bool ridge = isStrokeAxis(source, point, vec2(1.0, 0.0), center, axialProbe) ||
+                     isStrokeAxis(source, point, vec2(0.0, 1.0), center, axialProbe) ||
+                     isStrokeAxis(source, point, vec2(1.0, 1.0), center, diagonalProbe) ||
+                     isStrokeAxis(source, point, vec2(1.0, -1.0), center, diagonalProbe);
+        if (!ridge || descendsToInk(source, control, point, center, reach, inkLevel)) {
+            return original;
+        }
+        for (int index = 0; index < 8; index++) {
+            float angle = float(index) * 0.78539816;
+            vec2 inward = vec2(cos(angle), sin(angle));
+            if (hasSharpeningRing(source, control, point, inward, center, probe, reach, inkLevel)) {
+                return original;
+            }
+        }
+        return vec4(evidence.r, evidence.r, evidence.r, original.a);
+    }
+    """)
+
+    private static let faintStrokePaperKernel = CIKernel(source: """
+    float paperLuma(sampler image, vec2 point) {
+        return sample(image, samplerTransform(image, point)).r;
+    }
+
+    float paperMedian(float p0, float p1, float p2, float p3,
+                      float p4, float p5, float p6, float p7) {
+        float a = p0;
+        float b = p1;
+        float c = p2;
+        float d = p3;
+        float e = p4;
+        float f = p5;
+        float g = p6;
+        float h = p7;
+        float t = min(a, b); b = max(a, b); a = t;
+        t = min(c, d); d = max(c, d); c = t;
+        t = min(e, f); f = max(e, f); e = t;
+        t = min(g, h); h = max(g, h); g = t;
+        t = min(a, c); c = max(a, c); a = t;
+        t = min(b, d); d = max(b, d); b = t;
+        t = min(e, g); g = max(e, g); e = t;
+        t = min(f, h); h = max(f, h); f = t;
+        t = min(b, c); c = max(b, c); b = t;
+        t = min(f, g); g = max(f, g); f = t;
+        t = min(a, e); e = max(a, e); a = t;
+        t = min(d, h); h = max(d, h); d = t;
+        t = min(b, f); f = max(b, f); b = t;
+        t = min(c, g); g = max(c, g); c = t;
+        t = min(b, e); e = max(b, e); b = t;
+        t = min(d, g); g = max(d, g); d = t;
+        t = min(c, e); e = max(c, e); c = t;
+        t = min(d, f); f = max(d, f); d = t;
+        t = min(d, e); e = max(d, e); d = t;
+        if (e > 1.0) { return -1.0; }
+        if (f > 1.0) { return c; }
+        if (g > 1.0) { return 0.5 * (c + d); }
+        if (h > 1.0) { return d; }
+        return 0.5 * (d + e);
+    }
+
+    float paperTap(sampler source, sampler control, vec2 point, float inkLevel) {
+        if (paperLuma(control, point) <= inkLevel) { return 2.0; }
+        return clamp(paperLuma(source, point), 0.0, 1.0);
+    }
+
+    float paperDeviation(float value, float median) {
+        if (value > 1.0) { return 2.0; }
+        return abs(value - median);
+    }
+
+    kernel vec4 faintStrokePaper(sampler source, sampler control, float inkLevel) {
+        vec2 point = destCoord();
+        float center = paperLuma(source, point);
+        float minimumDepth = 0.055;
+        if (center > 1.0 - minimumDepth) {
+            return vec4(0.0);
+        }
+        float a = paperTap(source, control, point + vec2(7.0, 3.0), inkLevel);
+        float b = paperTap(source, control, point - vec2(7.0, 3.0), inkLevel);
+        float c = paperTap(source, control, point + vec2(7.0, -3.0), inkLevel);
+        float d = paperTap(source, control, point - vec2(7.0, -3.0), inkLevel);
+        float e = paperTap(source, control, point + vec2(3.0, 7.0), inkLevel);
+        float f = paperTap(source, control, point - vec2(3.0, 7.0), inkLevel);
+        float g = paperTap(source, control, point + vec2(3.0, -7.0), inkLevel);
+        float h = paperTap(source, control, point - vec2(3.0, -7.0), inkLevel);
+        float median = paperMedian(a, b, c, d, e, f, g, h);
+        float depth = median - center;
+        if (depth < minimumDepth) {
+            return vec4(0.0);
+        }
+        float mad = paperMedian(paperDeviation(a, median), paperDeviation(b, median),
+                                paperDeviation(c, median), paperDeviation(d, median),
+                                paperDeviation(e, median), paperDeviation(f, median),
+                                paperDeviation(g, median), paperDeviation(h, median));
+        if (depth < 3.0 * mad) {
+            return vec4(0.0);
+        }
+        float brightPaper = smoothstep(0.72, 0.87, median);
+        float stroke = smoothstep(0.035, 0.13, depth);
+        float value = 1.0 - 0.85 * brightPaper * stroke;
+        return vec4(value, value, value, 1.0);
+    }
+    """)
+
     private static let chromaticDifferenceKernel = CIColorKernel(source: """
     kernel vec4 chromaticDifference(__sample source, __sample background) {
         vec3 delta = source.rgb - background.rgb;
@@ -214,6 +420,33 @@ enum ShadingCorrector {
             throw ImageProcessingError.filterFailed("LuminanceLevels")
         }
         return output.cropped(to: image.extent)
+    }
+
+    static func preserveDarkStrokesOnBrightPaper(_ output: CIImage, source: CIImage,
+                                                 radius: CGFloat) throws -> CIImage {
+        let gray = try grayscale(source).clampedToExtent()
+        let radius = max(2, radius)
+        let protection = max(2, min(5, radius * 0.25))
+        let probe = max(2.5, min(4, protection * 0.8))
+        let reach = max(14, protection * 4)
+        let control = output.clampedToExtent()
+        guard let faintStrokePaperKernel,
+              let candidate = faintStrokePaperKernel.apply(extent: output.extent, roiCallback: { _, rect in
+                  rect.insetBy(dx: -7, dy: -7)
+              }, arguments: [gray, control, existingInkLevel]) else {
+            throw ImageProcessingError.filterFailed("FaintStrokePaper")
+        }
+        guard let nearbyControl = CIFilter(name: "CIMorphologyMinimum", parameters: [
+            kCIInputImageKey: control,
+            kCIInputRadiusKey: protection
+        ])?.outputImage,
+        let faintStrokeKernel,
+        let corrected = faintStrokeKernel.apply(extent: output.extent, roiCallback: { index, rect in
+            index <= 1 ? rect.insetBy(dx: -reach - 2, dy: -reach - 2) : rect
+        }, arguments: [control, gray, candidate, nearbyControl, existingInkLevel, probe, reach]) else {
+            throw ImageProcessingError.filterFailed("RecoverFaintStroke")
+        }
+        return corrected
     }
 
     static func preserveBrightChromaticContrast(_ output: CIImage, source: CIImage,

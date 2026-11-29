@@ -318,6 +318,363 @@ final class DocumentImageProcessorTests: XCTestCase {
         XCTAssertLessThan((road.max() ?? 0) - (road.min() ?? 0), 24, "gray road became mottled: \(details)")
     }
 
+    func testBrightPaperStrokeGuardBoostsNarrowInkButNotTextureOrDarkPaper() throws {
+        let size = CGSize(width: 32, height: 24)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        let fixture = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            let panels: [(CGFloat, CGFloat)] = [(0, 0.94), (12, 0.50)]
+            for (y, paper) in panels {
+                UIColor(white: paper, alpha: 1).setFill()
+                context.fill(CGRect(x: 0, y: y, width: 32, height: 12))
+                UIColor(white: paper - 0.02, alpha: 1).setFill()
+                context.fill(CGRect(x: 6, y: y, width: 1, height: 12))
+                UIColor(white: paper - 0.12, alpha: 1).setFill()
+                context.fill(CGRect(x: 16, y: y, width: 2, height: 12))
+            }
+        }
+        let source = CIImage(cgImage: try XCTUnwrap(fixture.cgImage))
+        let white = CIImage(color: CIColor(red: 1, green: 1, blue: 1)).cropped(to: source.extent)
+        let guarded = try ShadingCorrector.preserveDarkStrokesOnBrightPaper(white, source: source, radius: 2)
+        let result = try XCTUnwrap(ImageRendering.context.createCGImage(guarded, from: source.extent))
+        let pixels = try PageBitmap(result)
+        XCTAssertLessThan(pixels.luminance(atX: 16, y: 6), 100)
+        XCTAssertGreaterThan(pixels.luminance(atX: 6, y: 6), 245)
+        XCTAssertGreaterThan(pixels.luminance(atX: 16, y: 18), 245)
+    }
+
+    func testBlackAndWhiteDoesNotWidenDarkStrokesOrDarkenTheirShoulders() throws {
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 520, height: 80), format: format).image { context in
+            UIColor(white: 0.94, alpha: 1).setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 520, height: 80))
+            let bands: [(CGFloat, CGFloat)] = [(7, 0.90), (5, 0.84), (3, 0.08)]
+            for (width, tone) in bands {
+                UIColor(white: tone, alpha: 1).setFill()
+                context.fill(CGRect(x: 48 - (width - 1) / 2, y: 12, width: width, height: 56))
+            }
+        }
+        let stages = try blackAndWhiteStages(for: image, includeStrokeRecovery: false)
+        let baseline = try XCTUnwrap(stages.last?.image)
+        let control = try PageBitmap(XCTUnwrap(
+            ImageRendering.context.createCGImage(baseline, from: baseline.extent, format: .RGBA8,
+                                                  colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        ))
+        let output = try processor.apply(.blackAndWhite, to: image)
+        let candidate = try PageBitmap(XCTUnwrap(output.cgImage))
+        func profile(_ bitmap: PageBitmap) -> [Double] {
+            (45...51).map { x in
+                (32..<48).reduce(0.0) { $0 + bitmap.luminance(atX: Double(x), y: Double($1)) } / 16
+            }
+        }
+        let before = profile(control)
+        let after = profile(candidate)
+        let details = "control=\(before), candidate=\(after)"
+        func darkWidth(_ profile: [Double]) -> Int { profile.filter { $0 < 150 }.count }
+        XCTAssertGreaterThanOrEqual(darkWidth(before), 3, details)
+        XCTAssertEqual(darkWidth(after), darkWidth(before), "dark stroke width changed: \(details)")
+        for shoulder in [0, 1, 5, 6] {
+            XCTAssertEqual(after[shoulder], before[shoulder], accuracy: 2, "dark stroke halo: \(details)")
+        }
+    }
+
+    func testBlackAndWhiteDoesNotAddHalosToCameraSoftenedInk() throws {
+        let size = CGSize(width: 520, height: 220)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = true
+        let fixture = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            for y in stride(from: 0, to: 220, by: 4) {
+                for x in stride(from: 0, to: 520, by: 4) {
+                    let texture = 0.008 * sin(Double(x) * 0.43) + 0.006 * cos(Double(y + 2 * x) * 0.79)
+                    UIColor(white: 0.94 + texture, alpha: 1).setFill()
+                    context.fill(CGRect(x: x, y: y, width: 4, height: 4))
+                }
+            }
+            let canvas = context.cgContext
+            let inks: [(CGFloat, CGFloat)] = [(1.7, 0.40), (2.0, 0.56), (2.5, 0.65), (3.7, 0.71)]
+            for (row, ink) in inks.enumerated() {
+                let y = CGFloat(21 + 48 * row)
+                canvas.setLineWidth(ink.0)
+                canvas.setLineCap(.round)
+                canvas.setLineJoin(.round)
+                canvas.setStrokeColor(UIColor(white: ink.1, alpha: 1).cgColor)
+                for column in 0..<8 {
+                    let x = CGFloat(37 + 43 * column) + CGFloat(column % 3) / 3
+                    canvas.move(to: CGPoint(x: x, y: y + 29))
+                    canvas.addLine(to: CGPoint(x: x, y: y))
+                    canvas.addQuadCurve(to: CGPoint(x: x + 18, y: y + 15),
+                                        control: CGPoint(x: x + 22, y: y - 3))
+                    canvas.addLine(to: CGPoint(x: x + 1, y: y + 17))
+                    canvas.strokePath()
+                }
+            }
+        }
+        let source = CIImage(cgImage: try XCTUnwrap(fixture.cgImage))
+        let blurred = source.clampedToExtent().applyingFilter("CIGaussianBlur", parameters: [
+            kCIInputRadiusKey: 1.6
+        ]).cropped(to: source.extent)
+        let raster = try XCTUnwrap(ImageRendering.context.createCGImage(blurred, from: source.extent))
+        let jpeg = try XCTUnwrap(UIImage(cgImage: raster).jpegData(compressionQuality: 0.82))
+        let photo = try XCTUnwrap(UIImage(data: jpeg))
+        let baseline = try XCTUnwrap(blackAndWhiteStages(for: photo, includeStrokeRecovery: false).last?.image)
+        let before = try PageBitmap(XCTUnwrap(
+            ImageRendering.context.createCGImage(baseline, from: baseline.extent, format: .RGBA8,
+                                                  colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        ))
+        let after = try PageBitmap(XCTUnwrap(processor.apply(.blackAndWhite, to: photo).cgImage))
+        var shoulders = 0
+        var maxLoss = 0.0
+        for y in 4..<(before.height - 4) {
+            for x in 4..<(before.width - 4) {
+                let luma = before.luminance(atX: Double(x), y: Double(y))
+                guard luma > 150, (-2...2).contains(where: { dy in
+                    (-2...2).contains(where: { dx in
+                        dx * dx + dy * dy <= 4 &&
+                            before.luminance(atX: Double(x + dx), y: Double(y + dy)) < 140
+                    })
+                }) else { continue }
+                shoulders += 1
+                maxLoss = max(maxLoss, luma - after.luminance(atX: Double(x), y: Double(y)))
+            }
+        }
+        XCTAssertGreaterThan(shoulders, 100, "fixture did not produce enough established stroke edges")
+        XCTAssertLessThanOrEqual(maxLoss, 2, "soft ink shoulders darkened by up to \(maxLoss) levels")
+    }
+
+    func testFaintStrokeRecoveryRejectsExtendedBlurSkirtButKeepsNearbyLine() throws {
+        let width = 108, height = 86
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
+        let sigma = 3.45
+        let weights = (-14...14).map { exp(-0.5 * pow(Double($0) / sigma, 2)) }
+        let total = weights.reduce(0, +)
+        func coverage(_ coordinate: Int, _ range: Range<Int>) -> Double {
+            weights.enumerated().reduce(0.0) {
+                $0 + (range.contains(coordinate + $1.offset - 14) ? $1.element : 0)
+            } / total
+        }
+        let stem = (0..<width).map { coverage($0, 57..<64) }
+        let foot = (0..<width).map { coverage($0, 64..<77) }
+        let control = try XCTUnwrap(renderer.image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            UIColor(white: 0.2, alpha: 1).setFill()
+            context.fill(CGRect(x: 58, y: 8, width: 5, height: 62))
+            context.fill(CGRect(x: 63, y: 64, width: 12, height: 5))
+        }.cgImage)
+        let baseline = try PageBitmap(control)
+        let output = CIImage(cgImage: control)
+        func recover(withLine: Bool) throws -> PageBitmap {
+            let source = try XCTUnwrap(renderer.image { context in
+                for y in 0..<height {
+                    let stemY = coverage(y, 8..<70), footY = coverage(y, 63..<70)
+                    for x in 0..<width {
+                        let glyph = stem[x] * stemY + foot[x] * footY
+                        let luma = withLine && x == 68 && (19..<55).contains(y) ? 0.77 : 0.94 - 0.89 * glyph
+                        UIColor(white: luma, alpha: 1).setFill()
+                        context.fill(CGRect(x: x, y: y, width: 1, height: 1))
+                    }
+                }
+            }.cgImage)
+            let recovered = try ShadingCorrector.preserveDarkStrokesOnBrightPaper(
+                output, source: CIImage(cgImage: source), radius: 20)
+            return try PageBitmap(XCTUnwrap(ImageRendering.context.createCGImage(recovered, from: output.extent)))
+        }
+
+        let skirtOnly = try recover(withLine: false)
+        var added = 0
+        for y in 32..<46 {
+            for x in 48...72 where !(58...62).contains(x) {
+                let before = baseline.luminance(atX: Double(x), y: Double(y))
+                let after = skirtOnly.luminance(atX: Double(x), y: Double(y))
+                if before - after >= 16 { added += 1 }
+            }
+        }
+        XCTAssertEqual(added, 0, "darkened blur-skirt pixels within 10 px of control ink")
+        let withLine = try recover(withLine: true)
+        XCTAssertGreaterThanOrEqual(baseline.luminance(atX: 68, y: 36) - withLine.luminance(atX: 68, y: 36), 32,
+                                    "separate faint line six pixels from control ink was not recovered")
+    }
+
+    func testFaintStrokeRecoveryDoesNotDarkenSharpeningRings() throws {
+        let width = 128, height = 64
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
+        let core = 60...62
+        func blur(_ input: [Double], sigma: Double) -> [Double] {
+            let radius = Int((3 * sigma).rounded())
+            let offsets = -radius...radius
+            let weights = offsets.map { exp(-0.5 * pow(Double($0) / sigma, 2)) }
+            let total = weights.reduce(0, +)
+            return input.indices.map { x in
+                zip(offsets, weights).reduce(0.0) { sum, tap in
+                    sum + tap.1 * input[max(0, min(width - 1, x + tap.0))]
+                } / total
+            }
+        }
+        let glyph = (0..<width).map { core.contains($0) ? 0.14 : 0.94 }
+        var profile = blur(glyph, sigma: 0.7)
+        // A crop across the middle of a dark glyph stem after two high-boost sharpening passes.
+        for _ in 0..<2 {
+            let lowPass = blur(profile, sigma: 2.5)
+            profile = zip(profile, lowPass).map { pair in pair.0 + 2.5 * (pair.0 - pair.1) }
+        }
+        XCTAssertGreaterThan(profile[65], 0.97)
+        XCTAssertLessThan(profile[69], 0.88)
+        let source = try XCTUnwrap(renderer.image { context in
+            for x in 0..<width {
+                UIColor(white: max(0, min(1, profile[x])), alpha: 1).setFill()
+                context.fill(CGRect(x: x, y: 0, width: 1, height: height))
+            }
+        }.cgImage)
+        let control = try XCTUnwrap(renderer.image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            UIColor(white: 0.2, alpha: 1).setFill()
+            context.fill(CGRect(x: 60, y: 0, width: 3, height: height))
+        }.cgImage)
+        let baseline = try PageBitmap(control)
+        let output = CIImage(cgImage: control)
+        let recovered = try ShadingCorrector.preserveDarkStrokesOnBrightPaper(
+            output, source: CIImage(cgImage: source), radius: 12)
+        let bitmap = try PageBitmap(XCTUnwrap(ImageRendering.context.createCGImage(recovered, from: output.extent)))
+        var added = 0
+        for y in 0..<height {
+            for x in 48...74 where !core.contains(x) {
+                if baseline.luminance(atX: Double(x), y: Double(y)) -
+                    bitmap.luminance(atX: Double(x), y: Double(y)) >= 16 {
+                    added += 1
+                }
+            }
+        }
+        XCTAssertEqual(added, 0, "darkened sharpening-ring pixels within 12 px of control ink")
+    }
+
+    func testFaintStrokeRecoveryDoesNotDarkenFlatNoisyPaperNearText() throws {
+        let width = 128, height = 72
+        let stem = 60...62
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
+        let control = try XCTUnwrap(renderer.image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            UIColor(white: 0.18, alpha: 1).setFill()
+            context.fill(CGRect(x: 60, y: 0, width: 3, height: height))
+        }.cgImage)
+        let source = try XCTUnwrap(renderer.image { context in
+            let texture = [-6, 0, 6, 0]
+            for y in stride(from: 0, to: height, by: 12) {
+                for x in 0..<width {
+                    let distance = max(stem.lowerBound - x, x - stem.upperBound)
+                    let falloff = min(5, max(0, distance - 16))
+                    let luma = stem.contains(x) ? 46 : 214 + falloff + texture[(x + y / 12) % texture.count]
+                    UIColor(white: Double(luma) / 255, alpha: 1).setFill()
+                    context.fill(CGRect(x: x, y: y, width: 1, height: 12))
+                }
+            }
+        }.cgImage)
+        let output = CIImage(cgImage: control)
+        let recovered = try ShadingCorrector.preserveDarkStrokesOnBrightPaper(
+            output, source: CIImage(cgImage: source), radius: 20)
+        let baseline = try PageBitmap(control)
+        let result = try PageBitmap(XCTUnwrap(ImageRendering.context.createCGImage(recovered, from: output.extent)))
+        var added = 0
+        for y in 0..<height {
+            for x in (stem.lowerBound - 12)...(stem.upperBound + 12) {
+                if baseline.luminance(atX: Double(x), y: Double(y)) -
+                    result.luminance(atX: Double(x), y: Double(y)) >= 16 {
+                    added += 1
+                }
+            }
+        }
+        XCTAssertEqual(added, 0, "darkened paper-texture pixels within 12 px of control ink")
+    }
+
+    func testFaintNeutralMarksRecoverWithAndWithoutNearbyDarkText() throws {
+        let size = CGSize(width: 128, height: 80)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        func draw(_ includeFaintMarks: Bool) throws -> CGImage {
+            try XCTUnwrap(renderer.image { context in
+                UIColor(white: includeFaintMarks ? 0.94 : 1, alpha: 1).setFill()
+                context.fill(CGRect(origin: .zero, size: size))
+                UIColor(white: 0.18, alpha: 1).setFill()
+                context.fill(CGRect(x: 29, y: 8, width: 2, height: 64))
+                guard includeFaintMarks else { return }
+                UIColor(white: 0.79, alpha: 1).setFill()
+                context.fill(CGRect(x: 36, y: 14, width: 1, height: 52))
+                context.fill(CGRect(x: 64, y: 14, width: 1, height: 52))
+                let canvas = context.cgContext
+                canvas.setStrokeColor(UIColor(white: 0.80, alpha: 1).cgColor)
+                canvas.setLineWidth(2)
+                canvas.strokeEllipse(in: CGRect(x: 86, y: 23, width: 28, height: 34))
+            }.cgImage)
+        }
+        let control = CIImage(cgImage: try draw(false))
+        let result = try ShadingCorrector.preserveDarkStrokesOnBrightPaper(
+            control, source: CIImage(cgImage: try draw(true)), radius: 12)
+        let bitmap = try PageBitmap(XCTUnwrap(ImageRendering.context.createCGImage(result, from: control.extent)))
+        for x in [36.0, 64.0] {
+            XCTAssertLessThanOrEqual(bitmap.luminance(atX: x, y: 39), 223, "neutral pencil line at x=\(x)")
+        }
+        for (x, y) in [(86, 39), (113, 39), (99, 23), (99, 56)] {
+            let core = ((y - 1)...(y + 1)).flatMap { row in
+                ((x - 1)...(x + 1)).map { bitmap.luminance(atX: Double($0), y: Double(row)) }
+            }
+            XCTAssertLessThanOrEqual(try XCTUnwrap(core.min()), 223, "faded neutral stamp rim at (\(x), \(y))")
+        }
+        XCTAssertGreaterThanOrEqual(bitmap.luminance(atX: 100, y: 39), 250, "stamp center must stay white")
+    }
+
+    func testBlackAndWhiteKeepsNeutralThinInkLegibleOnPaperTexture() throws {
+        let size = CGSize(width: 240, height: 240)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            for y in stride(from: 0, to: 240, by: 8) {
+                for x in stride(from: 0, to: 240, by: 8) {
+                    let texture = 0.012 * (sin(Double(x) * 0.71) + cos(Double(y) * 0.63))
+                    UIColor(white: 0.94 - 0.1811 * texture, alpha: 1).setFill()
+                    context.fill(CGRect(x: x, y: y, width: 8, height: 8))
+                }
+            }
+            let canvas = context.cgContext
+            let ink = UIColor(white: 0.765, alpha: 1)
+            canvas.setLineWidth(2)
+            canvas.setStrokeColor(ink.cgColor)
+            canvas.move(to: CGPoint(x: 20, y: 64))
+            canvas.addLine(to: CGPoint(x: 220, y: 64))
+            canvas.strokePath()
+            ("FINE" as NSString).draw(at: CGPoint(x: 38, y: 100), withAttributes: [
+                .font: UIFont.systemFont(ofSize: 20), .foregroundColor: ink
+            ])
+            canvas.setLineWidth(3)
+            canvas.setStrokeColor(UIColor(white: 0.72, alpha: 1).cgColor)
+            canvas.move(to: CGPoint(x: 20, y: 165))
+            canvas.addLine(to: CGPoint(x: 220, y: 165))
+            canvas.strokePath()
+        }
+        let output = try processor.apply(.blackAndWhite, to: image)
+        let pixels = try PageBitmap(XCTUnwrap(output.cgImage))
+        func mean(_ rows: Range<Int>) -> Double {
+            rows.reduce(0.0) { sum, row in
+                sum + (25..<120).reduce(0.0) { $0 + pixels.luminance(atX: Double($1), y: Double(row)) }
+            } / Double(95 * rows.count)
+        }
+        XCTAssertGreaterThan(mean(132..<156) - mean(96..<128), 12)
+    }
+
     func testBlackAndWhitePreservesWhiteKnockoutTextOnNavy() throws {
         let size = CGSize(width: 240, height: 240)
         let format = UIGraphicsImageRendererFormat.default()
@@ -836,6 +1193,17 @@ final class DocumentImageProcessorTests: XCTestCase {
         paperX: Range<Int>,
         paperY: Range<Int>
     ) throws -> [(name: String, label: Double, paper: Double)] {
+        try blackAndWhiteStages(for: image).map { stage in
+            (
+                name: stage.name,
+                label: try meanLuminance(stage.image, x: labelX, y: labelY),
+                paper: try meanLuminance(stage.image, x: paperX, y: paperY)
+            )
+        }
+    }
+
+    private func blackAndWhiteStages(for image: UIImage, includeStrokeRecovery: Bool = true)
+        throws -> [(name: String, image: CIImage)] {
         let source = CIImage(cgImage: try XCTUnwrap(image.cgImage))
         let flat = try ShadingCorrector.flattened(source)
         let gray = try ShadingCorrector.grayscale(flat)
@@ -884,25 +1252,22 @@ final class DocumentImageProcessorTests: XCTestCase {
         ])?.outputImage else {
             throw ImageProcessingError.filterFailed("CIMinimumCompositing")
         }
-        let final = try ShadingCorrector.preserveBrightChromaticContrast(
+        let control = try ShadingCorrector.preserveBrightChromaticContrast(
             colorCombined.cropped(to: extent), source: gray, local: local.cropped(to: extent),
             chromatic: chromaticRamp
         )
-        let stages: [(name: String, image: CIImage)] = [
+        let final = includeStrokeRecovery ? try ShadingCorrector.preserveDarkStrokesOnBrightPaper(
+            control, source: source, radius: radius
+        ) : control
+        return [
             ("source", source), ("flat", flat), ("gray", gray),
             ("local", local.cropped(to: extent)), ("ratio", ratio.cropped(to: extent)),
             ("adaptive", adaptive), ("global", global), ("chroma", chroma),
             ("chroma-ramp", chromaticRamp), ("chromatic-mask", chromatic),
             ("combined", combined.cropped(to: extent)),
-            ("color-combined", colorCombined.cropped(to: extent)), ("final", final)
+            ("color-combined", colorCombined.cropped(to: extent)),
+            ("control", control), ("final", final)
         ]
-        return try stages.map { stage in
-            (
-                name: stage.name,
-                label: try meanLuminance(stage.image, x: labelX, y: labelY),
-                paper: try meanLuminance(stage.image, x: paperX, y: paperY)
-            )
-        }
     }
 
     private func meanLuminance(_ image: CIImage, x: Range<Int>, y: Range<Int>) throws -> Double {
