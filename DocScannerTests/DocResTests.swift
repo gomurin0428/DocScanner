@@ -33,7 +33,7 @@ final class DocResTests: XCTestCase {
         let original = try processor.apply(.original, to: image)
         XCTAssertEqual(try PageBitmap(XCTUnwrap(original.cgImage)).data,
                        try PageBitmap(XCTUnwrap(image.cgImage)).data)
-        for filter in [PageFilter.enhanced, .grayscale, .blackAndWhite] {
+        for filter in [PageFilter.enhanced, .grayscale] {
             let result = try processor.apply(filter, to: image)
             XCTAssertEqual(result.size, image.size)
         }

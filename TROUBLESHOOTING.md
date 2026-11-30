@@ -131,42 +131,6 @@
   `.renamedDocumentNotFound`（ファイル名入り英語メッセージ）を投げる。
   回帰テスト `testSymlinkedDirectorySaveAndRename`（symlink 親ディレクトリ経由）で再現検証
 
-# トラブルシューティング: blackAndWhite に黒いノイズ斑点が出る（レシピは正しいのに）
-
-## 症状
-- 陰影除去レシピ導入後も、実写真の blackAndWhite で影領域に黒い斑点ノイズが乗る。
-  プロトタイプ（CLI）の出力とは明らかに違う
-
-## 原因候補と切り分け
-- フィルタ構成・定数はプロトタイプと一致。違いは CIContext の
-  workingColorSpace のみ。デフォルト `CIContext()` はリニア光で演算するため、
-  ガンマエンコード済み sRGB で調整した除算・レベル・閾値の定数がずれる
-
-## 対処
-- 定数がチューニングされた色空間と同じワーキングスペースを使う:
-  `CIContext(options: [.workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!])`。
-  DocumentImageProcessor のコンテキストのみこれに固定する（DocumentDetector は別物）。
-- 一般化すれば「CI フィルタ定数はワーキングカラースペース依存」—
-  閾値・レベル・除算レシピを移植するときはプロトタイプの context 設定も一緒に移植する
-
-# トラブルシューティング: blackAndWhite で細い線・薄い文字が消える
-
-## 症状
-- 実機スキャンを白黒 PDF 化すると、薄い/細いストローク（ハイフン、漢字の横画、
-  小さなレターヘッド文字）が消失する。手ブレで縦方向に滲んだ画素はさらに消えやすい
-
-## 原因候補と切り分け
-- 旧実装は平坦化グレーに対し `CIColorThreshold` 0.88 のハードなグローバル閾値を
-  掛けていた。紙より少し暗いだけの細線（輝度 0.7–0.8 台）は一律で白へ潰れる
-
-## 対処
-- 適応閾値 + アンチエイリアス化に変更: `g/local`（local = ガウスぼかし、
-  r = 0.008×max(W,H)）の比を ramp(0.78, 0.94) で 2 値化し、
-  `ramp(g, 0.45, 0.70)` のグローバル側と `CIMinimumCompositing` で min 合成。
-  細線は局所比で拾い、大きな黒領域のくり抜きはグローバル側で防ぐ。
-  出力は厳密な 2 値ではなくアンチエイリアス付き
-- 回帰テスト `testBlackAndWhiteKeepsFaintThinStrokes`（0.75 輝度の 2px 細線）で検証
-
 # トラブルシューティング: シミュレータでインポート画像が下端帯だけに切り出される
 
 ## 症状

@@ -99,7 +99,7 @@ final class DocumentDraftTests: XCTestCase {
         let page = makePage()
         let draft = DocumentDraft(pages: [page])
         let unknown = UUID()
-        draft.setFilter(.blackAndWhite, for: unknown)
+        draft.setFilter(.grayscale, for: unknown)
         draft.rotate(by: 1, for: unknown)
         draft.remove(id: unknown)
         XCTAssertEqual(draft.pages.count, 1)

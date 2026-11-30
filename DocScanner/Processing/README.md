@@ -8,7 +8,7 @@ Core Image / Vision を使った画像処理（フィルタ・回転・書類検
 | --- | --- | --- |
 | `ImageProcessingError` | `invalidImage` / `filterFailed` / `renderFailed` | 画像処理失敗の LocalizedError |
 | `DocumentImageProcessor` | `init()` | CIContext 生成 |
-| `DocumentImageProcessor` | `apply(_:to:)` | PageFilter を画像へ適用（陰影除去 + レベル補正、白黒は適応閾値+グローバルランプの min 合成、ピクセルサイズ保持、throws） |
+| `DocumentImageProcessor` | `apply(_:to:)` | PageFilter を画像へ適用（Enhanced / Grayscale では陰影除去 + レベル補正、ピクセルサイズ保持、throws） |
 | `DocumentImageProcessor` | `rotate(_:quarterTurns:)` | 90°単位の時計回り回転（mod 4、負値対応、throws） |
 | `DocumentImageProcessor` | `downscaled(_:maxPixelDimension:)` | 長辺を上限 px（既定 3000）以下へ縮小（アスペクト保持・scale=1、throws） |
 | `DocumentImageProcessor` | `normalizedCGImage(of:)` (private) | UIImage の向きを .up に正規化 |
