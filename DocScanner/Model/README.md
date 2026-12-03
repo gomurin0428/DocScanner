@@ -10,7 +10,7 @@
 | `ScannedPage` | `init(baseImage:filter:quarterTurns:)` | 新規ページ生成（id 自動採番） |
 | `ScannedPage` | `==(lhs:rhs:)` / `hash(into:)` | id ベースの等価・ハッシュ（ナビゲーション用 Hashable） |
 | `ScannedPage` | `renderedImage(using:)` | 回転 → フィルタ適用済みの最終画像を返す（throws） |
-| `PageFilter` | `original` / `enhanced` / `grayscale` / `blackAndWhite` | フィルタ種別 |
+| `PageFilter` | `original` / `enhanced` / `grayscale` | フィルタ種別。旧値 `blackAndWhite` はデコード時に `grayscale` へ移行 |
 | `PageFilter` | `id` / `displayName` | ForEach 用 id と英語表示名 |
 | `PDFPageSize` | `a4` / `letter` / `fitImage` | PDF ページサイズ種別 |
 | `PDFPageSize` | `id` / `displayName` / `fixedSize` | ForEach 用 id、表示名、固定 pt サイズ（fitImage は nil） |
@@ -36,7 +36,6 @@ classDiagram
         original
         enhanced
         grayscale
-        blackAndWhite
         +displayName: String
     }
     class PDFPageSize {

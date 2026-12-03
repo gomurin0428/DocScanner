@@ -27,9 +27,8 @@ enum ImageProcessingError: LocalizedError {
 struct DocumentImageProcessor {
 
     /// CI レンダリング用の共有コンテキスト。
-    /// 陰影除去・レベル補正・閾値の定数はガンマエンコード済み sRGB で調整済みのため
-    /// workingColorSpace を sRGB に固定する（デフォルトのリニア光だと除算・
-    /// 閾値処理の定数がずれ、2値化にノイズ斑点が出る）。
+    /// 陰影除去・レベル補正の定数はガンマエンコード済み sRGB で調整済みのため
+    /// workingColorSpace を sRGB に固定する。
     /// CGColorSpace.sRGB 生成は失敗しない定義名のため force unwrap する。
     private let context = ImageRendering.context
 
@@ -64,16 +63,9 @@ struct DocumentImageProcessor {
         case .original:
             break
         case .enhanced:
-            // 陰影除去で平坦化 → レベル補正 → 彩度 +15% → 輝度シャープ化
+            // 陰影除去で平坦化 → 輝度レベル補正 → 輝度シャープ化
             let flat = try learned.map { CIImage(cgImage: $0) } ?? ShadingCorrector.flattened(ci)
-            var output = try ShadingCorrector.levels(flat, black: 0.12, white: 0.92, gamma: 1.3)
-            guard let saturated = CIFilter(name: "CIColorControls", parameters: [
-                kCIInputImageKey: output,
-                kCIInputSaturationKey: 1.15
-            ])?.outputImage else {
-                throw ImageProcessingError.filterFailed("CIColorControls")
-            }
-            output = saturated
+            let output = try ShadingCorrector.luminanceLevels(flat, black: 0, white: 0.92, gamma: 1.3)
             guard let sharpened = CIFilter(name: "CISharpenLuminance", parameters: [
                 kCIInputImageKey: output,
                 kCIInputSharpnessKey: 0.5,
@@ -87,36 +79,6 @@ struct DocumentImageProcessor {
             let flat = try learned.map { CIImage(cgImage: $0) } ?? ShadingCorrector.flattened(ci)
             let gray = try ShadingCorrector.grayscale(flat)
             ci = try ShadingCorrector.levels(gray, black: 0.1, white: 0.92, gamma: 1.2)
-        case .blackAndWhite:
-            // 陰影除去で平坦化 → グレースケール → 適応閾値（局所比）と
-            // グローバルランプの min 合成でアンチエイリアス付き 2 値化。
-            // ハードなグローバル閾値だと細線・薄い線が消えるため、
-            // g/local 比で文字を拾い、大きな黒領域のくり抜きはグローバル側で防ぐ
-            let flat = try learned.map { CIImage(cgImage: $0) } ?? ShadingCorrector.flattened(ci)
-            let gray = try ShadingCorrector.grayscale(flat)
-            let extent = ci.extent
-            let radius = 0.008 * max(extent.width, extent.height)
-            guard let local = CIFilter(name: "CIGaussianBlur", parameters: [
-                kCIInputImageKey: gray.clampedToExtent(),
-                kCIInputRadiusKey: radius
-            ])?.outputImage else {
-                throw ImageProcessingError.filterFailed("CIGaussianBlur")
-            }
-            guard let ratio = CIFilter(name: "CIDivideBlendMode", parameters: [
-                kCIInputImageKey: local.cropped(to: extent),
-                kCIInputBackgroundImageKey: gray
-            ])?.outputImage else {
-                throw ImageProcessingError.filterFailed("CIDivideBlendMode")
-            }
-            let adaptive = try ShadingCorrector.ramp(ratio.cropped(to: extent), lo: 0.78, hi: 0.94)
-            let global = try ShadingCorrector.ramp(gray, lo: 0.45, hi: 0.70)
-            guard let combined = CIFilter(name: "CIMinimumCompositing", parameters: [
-                kCIInputImageKey: adaptive,
-                kCIInputBackgroundImageKey: global
-            ])?.outputImage else {
-                throw ImageProcessingError.filterFailed("CIMinimumCompositing")
-            }
-            ci = combined.cropped(to: extent)
         }
 
         // 出力を入力 extent に合わせてピクセルサイズを保持する

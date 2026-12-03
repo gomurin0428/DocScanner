@@ -36,12 +36,11 @@ DocScanner で使っている Apple フレームワークの使い方とハマ�
 
 ## Core Image（フィルタ・回転）
 
-- **陰影除去（ShadingCorrector）**：実写真では紙の一部が暗い影になるため、グローバル閾値や一律コントラストでは破綻する。背景（紙の明るさ）を「長辺 512px 縮小 → `CIMorphologyMaximum` r6（文字を消す）→ `CIGaussianBlur` r12 → 元サイズへ拡大」で推定し、`CIDivideBlendMode`（inputImage=背景, backgroundImage=元画像）で `image / background` として平坦化する。これが enhanced / grayscale / blackAndWhite の共通前段。
-- **レベル補正**：`CIColorMatrix`（RGB スケール k=1/(white-black)、バイアス -black*k）→ `CIColorClamp` → `CIGammaAdjust(power)`。フィルタごとの定数：enhanced (0.12, 0.92, 1.3) + `CIColorControls` saturation 1.15 + `CISharpenLuminance` 0.5/r1.5、grayscale (0.1, 0.92, 1.2)、blackAndWhite (0.0, 0.95, 1.0) → `CIColorThreshold` 0.88。
+- **陰影除去（ShadingCorrector）**：実写真では紙の一部が暗い影になるため、一律コントラストでは補正しきれない。DocRes を使わない場合は、縮小 → `CIMorphologyMaximum` → `CIGaussianBlur` → 元サイズへの拡大で紙の明るさを推定する。Enhanced と Grayscale の共通前段。
+- **レベル補正**：`CIColorMatrix`（RGB スケール k=1/(white-black)、バイアス -black*k）→ `CIColorClamp` → `CIGammaAdjust(power)`。Enhanced は輝度レベル (0, 0.92, 1.3) を RGB 共通のゲインで適用して `CISharpenLuminance` 0.5/r1.5、Grayscale は (0.1, 0.92, 1.2)。
 - `CIColorControls`：`inputSaturation 0` でグレースケール、彩度補正にも使用。
 - `CISharpenLuminance`：エッジを強調（enhanced 用）。`inputSharpness 0.5`、`inputRadius 1.5`。
-- **blackAndWhite は適応閾値 + AA**（ビルド 4 で変更）：`local = CIGaussianBlur(g, r=0.008×max(W,H))` と `g/local` の比を `ramp(0.78,0.94)`、`g` を `ramp(0.45,0.70)` でランプし `CIMinimumCompositing` で min 合成。旧 `CIColorThreshold` 0.88 のハード閾値は薄い/細いストロークを白へ潰していた。`ramp` = CIColorMatrix + CIColorClamp。
-- **CIContext のワーキングスペースは sRGB 固定が必須**：`CIContext(options: [.workingColorSpace: sRGB])` で作る。上記の除算・レベル・閾値定数はガンマエンコード済み sRGB 空間で調整済みであり、デフォルト（リニア光）だと定数がずれて blackAndWhite に黒ノイズ斑点が出る。DocumentImageProcessor のみこのコンテキストを使う。
+- **CIContext のワーキングスペースは sRGB 固定が必須**：`CIContext(options: [.workingColorSpace: sRGB])` で作る。陰影除去・レベル補正の定数はガンマエンコード済み sRGB 空間で調整済み。
 - `CIImage.oriented(.right/.down/.left)`：90° 回転。`right` = 時計回り 90°。負の回転数は mod 4 に正規化。
 - `UIImage.imageOrientation != .up` の入力は CGImage が「生の向き」のままなので、先に UIGraphicsImageRenderer で .up に正規化する（これを怠ると検出・フィルタ・回転の座標が全てずれる）。
 - `CIFilter(name:)` / `outputImage` は Optional → **force unwrap 禁止**。nil なら typed error を throw する。

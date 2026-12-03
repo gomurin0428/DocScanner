@@ -1,15 +1,30 @@
 import Foundation
 
 /// ページに適用する画像フィルタの種類。
-enum PageFilter: String, CaseIterable, Identifiable {
+enum PageFilter: String, CaseIterable, Codable, Identifiable {
     /// フィルタなし（撮影画像そのまま）。
     case original
     /// コントラスト・彩度を強めシャープ化した強調フィルタ。
     case enhanced
     /// 彩度 0 のグレースケール。
     case grayscale
-    /// 2 値化した白黒フィルタ。
-    case blackAndWhite
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let rawValue = try container.decode(String.self)
+        if rawValue == "blackAndWhite" {
+            self = .grayscale
+        } else if let filter = Self(rawValue: rawValue) {
+            self = filter
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown page filter: \(rawValue)")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 
     /// Identifiable 準拠用の id。rawValue をそのまま返す。
     var id: String { rawValue }
@@ -23,7 +38,6 @@ enum PageFilter: String, CaseIterable, Identifiable {
         case .original: return "Original"
         case .enhanced: return "Enhanced"
         case .grayscale: return "Grayscale"
-        case .blackAndWhite: return "Black & White"
         }
     }
 }
